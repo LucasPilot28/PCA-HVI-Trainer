@@ -22680,5 +22680,615 @@ intentarSesionGuardada(); (function () {
   try { if (document.getElementById('bancoGrid') && document.getElementById('bancoGrid').children.length) tilePractice(); } catch (e) {}
 })();
 </script>
+<!-- ===== A320 Memory Items: modo recitado ===== -->
+<script>
+/* ============================================================================
+   MÓDULO: A320 MEMORY ITEMS — MODO RECITADO (v1)
+   ----------------------------------------------------------------------------
+   Añade a «Estudiar con tarjetas» un cuadro para RECITAR el memory item en voz
+   alta (o escribirlo) y ver qué pasos faltaron, cuáles se dijeron distinto y
+   cuáles quedaron fuera de orden.
+
+   - Módulo autónomo (IIFE). No modifica el motor ni el módulo A320: observa
+     #a320FlashSlot, lee window.A320Memory.items y envuelve migrarEstado().
+   - El texto de cada paso sale de la propia tarjeta. Aquí solo hay patrones
+     para reconocerlo. Si una tarjeta cambia y un paso ya no coincide, el paso
+     se muestra como «compruébalo tú» y se avisa en la consola.
+   - Voz: Web Speech API (Chrome, Edge, Safari). Sin ella, se escribe.
+   - Progreso: estado.a320rec = { 'id#escenario': { n, f: { paso: veces } } }
+
+   Instalación: en una etiqueta script propia, justo antes del cierre de body.
+   Consola: A320Recitado.evaluar('stall-recovery', 0, 'texto') · .verificar()
+   ============================================================================ */
+(function () {
+  'use strict';
+  if (window.A320Recitado) return;
+  if (!window.A320Memory || !window.A320Memory.items) {
+    console.warn('[a320 recitado] falta el módulo A320 Memory Items'); return;
+  }
+
+  /* ---------------------------------------------------------
+     1. Normalización: español/inglés y errores típicos del dictado
+     --------------------------------------------------------- */
+  var NUM = {
+    zero: 0, cero: 0, one: 1, uno: 1, two: 2, dos: 2, three: 3, tres: 3, four: 4, cuatro: 4, five: 5, cinco: 5,
+    ten: 10, diez: 10, twelve: 12, doce: 12, fifteen: 15, quince: 15
+  };
+  var CANON = [
+    [/\b(one|1|un)? ?(thousand)\b|\bmil\b/g, '1000'],
+    [/\b(one|a) hundred\b|\bcien\b/g, '100'], [/\bthree hundred\b|\btrescientos\b/g, '300'],
+    [/\bseventy ?eight\b|\bsetenta y ocho\b/g, '78'],
+    [/\b(zero|cero|one|uno|two|dos|three|tres|four|cuatro|five|cinco|ten|diez|twelve|doce|fifteen|quince)\b/g,
+      function (m) { return String(NUM[m]); }],
+    [/\b(\d+) (degrees?|grados?)\b/g, '$1 deg'],
+    [/\b(flight level|nivel( de vuelo)?|fl) ?(\d+)/g, 'fl$3'],
+    [/\bloss (of |off )?(the )?(brak\w*|break\w*)|\bperdida de (frenad\w*|frenos?)/g, 'lossbraking'],
+    [/\bpark(ing)? (brakes?|breaks?|brk)\b|\bfreno de (mano|estacionamiento|parking|aparcamiento)\b/g, 'parkbrake'],
+    [/\b(speed ?(brakes?|breaks?)|spd ?brk|aerofrenos?|frenos aerodinamicos)( lever)?\b/g, 'spdbrk'],
+    [/\b(auto ?(thrust|trust|throttles?)|a ?thr|empuje automatico)\b/g, 'athr'],
+    [/\b(auto ?pilots?|piloto automatico|a ?p( ?[12])?)\b/g, 'ap'],
+    [/\b(flight ?direct(or|ors|or s)|f ?d( ?s)?|directores? de vuelo)\b/g, 'fd'],
+    [/\b(toga|to ga|tow ga|yoga|t o g a|take ?off go ?around)\b/g, 'toga'],
+    [/\b(go ?around|motor y al aire|ida al aire)\b/g, 'goaround'],
+    [/\b(thrust|trust|throttles?|thr|empuje|palancas de empuje)( levers?)?\b/g, 'thr'],
+    [/\b(brakes?|breaks?|braking|breaking|brk|frenos?)\b/g, 'brake'],
+    [/\b(anti ?skid|a ?skid|(nose ?wheel|n ?w) ?(steering|strg)?( switch)?)\b/g, 'askid'],
+    [/\b(landing gear|gear|l ?g|tren( de aterrizaje)?)\b/g, 'gear'],
+    [/\b(vertical speed|v ?s|velocidad vertical)\b/g, 'vs'],
+    [/\b(heading|hdg|rumbo)\b/g, 'hdg'], [/\b(altitude|altitud|alt)\b/g, 'alt'],
+    [/\b(air ?speed|speed|spd|velocidad)\b/g, 'spd'],
+    [/\b(flight ?path|trayectoria)\b/g, 'fpath'],
+    [/\b(climb|clb|ascenso|subida)\b/g, 'clb'],
+    [/\b(wings? (are )?level(led|ed)?|level (the |your )?wings|alas niveladas|nivel\w* (las )?alas)\b/g, 'wingslevel'],
+    [/\b(wind ?shear|windshield|cizalladura)\b/g, 'windshear'],
+    [/\b(t ?cas|tee cas|tea cas+|tikas|tecas)\b/g, 'tcas'],
+    [/\b(a ?t ?c)\b/g, 'atc'], [/\b(s ?r ?s)\b/g, 'srs'], [/\b(f ?m ?a)\b/g, 'fma'],
+    [/\b(m ?c ?t|max\w* continuous( thr)?)\b/g, 'mct'], [/\b(e ?cam|ikam)\b/g, 'ecam'],
+    [/\b[vb] ?r\b|\bvelocidad de rotacion\b/g, 'vr'], [/\b[vb] ?1\b/g, 'v1'],
+    [/\b(configuration|configuracion|config|conf)\b/g, 'conf'],
+    [/\b(disconnect\w*|desconect\w*|apag\w*)\b/g, 'off'],
+    [/\b(ap|athr|fd|askid) (of|oft|fuera)\b/g, '$1 off'],
+    [/\b(don t|dont|do not|never|nunca|without|sin)\b/g, 'not']
+  ];
+  function normalizar(s) {
+    s = String(s || '').toLowerCase();
+    try { s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); } catch (e) { /* navegador antiguo */ }
+    s = s.replace(/(\d)[.,](?=\d{3}\b)/g, '$1').replace(/°/g, ' deg ').replace(/[^a-z0-9]+/g, ' ').trim();
+    CANON.forEach(function (c) { s = s.replace(c[0], c[1]); });
+    return s.replace(/\s+/g, ' ').trim();
+  }
+
+  /* ---------------------------------------------------------
+     2. Patrones
+     --------------------------------------------------------- */
+  // A y, como mucho n palabras después, B, sin cruzar ninguna palabra de «freno»
+  function src(a, b, n, freno) {
+    return '\\b(?:' + a + ')\\b(?: ' + (freno ? '(?!(?:' + freno + ')\\b)' : '') + '\\S+){0,' + n + '} (?:' + b + ')\\b';
+  }
+  function cerca(a, b, n, freno) { return new RegExp(src(a, b, n, freno)); }
+  function ambos(a, b, n, freno) { return new RegExp(src(a, b, n, freno) + '|' + src(b, a, n, freno)); }
+
+  var ON = 'on|keep|kept|maintain|mantener|not', OTRO = 'alt|hdg|spd|vs|fma';
+  var R = {
+    apOff: cerca('ap', 'off', 4, ON), apOn: ambos('ap', 'on|keep|kept|maintain|mantener|mantengo|engaged?', 2, 'off|fd|athr'),
+    athrOff: cerca('athr', 'off', 3, ON), fdOff: cerca('fd', 'off', 3, ON),
+    toga: ambos('thr', 'toga', 2), alas: /\bwingslevel\b/,
+    sbIn: ambos('spdbrk', 'retract\\w*|in|stow\\w*|retrai\\w*|adentro|dentro', 3, 'full|extend\\w*'),
+    sbFull: cerca('spdbrk', 'full|extend\\w*|max|afuera', 3),
+    conf: new RegExp(src('not|no', 'chang\\w*|cambi\\w*|toc\\w*|toqu\\w*|touch|modif\\w*', 3) + '(?: \\S+){0,4} (?:conf|flaps?|gear|slats?)\\b|' +
+      src('conf', 'maintain\\w*|keep|same|manten\\w*|not? (?:chang\\w*|cambi\\w*|toc\\w*)', 3) + '|' +
+      src('maintain|keep|manten\\w*', 'conf', 3)),
+    srs: /\bsrs\b/, back: /\b(back ?stick|pitch (\S+ ){0,3}(up|pull|full)|(palanca|sidestick) (\S+ ){0,2}(atras|full|back))\b/,
+    control: /\b(i have|i ve|i got|tengo)( the| el)? control\b/,
+    atc: ambos('atc', 'notif\\w*|inform\\w*|advis\\w*|avis\\w*|tell', 3),
+    fpath: ambos('fpath', 'adjust\\w*|ajust\\w*', 3), ga: /\bgoaround\b/,
+    guia: /\b(guidance|guiado|fpath|navigation|navegacion|clearance)\b/,
+    segun: /\b(ap|fd|automation|automatizacion|automatismo\w*)( \S+){0,4} (required|needed|requerido|requiera|necesario)\b/,
+    pitchNo: function (n) { return new RegExp('\\b(?:pitch|attitude)(?: (?!thr)\\S+){0,2} (?!' + n + '\\b)\\d+ ?(?:deg)?\\b'); }
+  };
+  function mal(re, es, en) { return { re: re, es: es, en: en }; }
+  var M = {
+    apKeep: mal(R.apOn, 'Dijiste mantener el AP; la tarjeta dice OFF.', 'You said keep the AP; the card says OFF.'),
+    sbOut: mal(R.sbFull, 'Dijiste speed brakes extendidos; la tarjeta dice comprobar retraídos.', 'You said speed brakes extended; the card says check retracted.')
+  };
+
+  /* Pasos: { k: clave exacta en la tarjeta, m: patrones (todos), g: grupo de
+     orden, r: 'pf'|'pm'|'ambos' (por defecto pf), o: condicional, mal } */
+  function p(k, m, g, extra) {
+    var s = { k: k, m: Array.isArray(m) ? m : [m], g: g, r: 'pf' };
+    if (extra) Object.keys(extra).forEach(function (x) { s[x] = extra[x]; });
+    return s;
+  }
+  var NOCONF_OBS = 'DO NOT CHANGE CONFIGURATION (SLATS/FLAPS, GEAR) UNTIL CLEAR OF OBSTACLE.';
+  var NOCONF_WS = 'DO NOT CHANGE CONFIGURATION (SLATS/FLAPS, GEAR) UNTIL OUT OF WINDSHEAR. CAREFULLY MONITOR FLIGHT PATH AND SPEED. WHEN OUT OF WINDSHEAR, SMOOTHLY RECOVER NORMAL CLIMB.';
+  function terreno(g) {
+    return [
+      p('AP|OFF', R.apOff, g, { mal: M.apKeep }), p('PITCH|PULL UP', R.back, g), p('THRUST LEVERS|TOGA', R.toga, g),
+      p('SPEED BRAKE LEVER|CHECK RETRACTED', R.sbIn, g + 1, { mal: M.sbOut }), p('BANK|WINGS LEVEL or ADJUST', R.alas, g + 1),
+      p(NOCONF_OBS, R.conf, g + 1)
+    ];
+  }
+  function crucero() {
+    return [
+      p('THR LEVERS|MCT', /\bmct\b/, 1), p('A/THR|DISCONNECT', R.athrOff, 1),
+      p('HDG|SET AS APPROPRIATE, PULL', ambos('hdg', 'pull', 6, 'alt|spd'), 2),
+      p('EO RECOVERY ALT|DETERMINE', /\b(recovery|ceiling|techo|rec max|prog)\b/, 2),
+      p('SPEED|SET, PULL', ambos('spd|green dot', 'pull', 7, 'alt|hdg'), 3),
+      p('EO RECOVERY ALT|SET, PULL (OPEN DES)', /\balt( (?!hdg|spd)\S+){0,5} pull\b|\bpull( \S+)? alt\b|\bop(en)? des\w*\b/, 3)
+    ];
+  }
+  var cierreRA = [
+    p('ATC|NOTIFY', R.atc, 4, { r: 'pm' }), p('LATERAL AND VERTICAL GUIDANCE|ADJUST', R.guia, 4), p('AP/FD|AS REQUIRED', R.segun, 4)
+  ];
+  var ESC = {
+    'stall-recovery': [{ pasos: [
+      p('Announce "STALL, I have control"', [/\bstall\b/, R.control], 1),
+      p('NOSE DOWN PITCH CONTROL|APPLY', /\b(nose ?down|pitch( \S+){0,2} down|down( \S+){0,2} pitch|(nariz|morro) abajo|baj\w*( \S+){0,2} (nariz|morro)|reduc\w*( \S+){0,3} (aoa|angle|angulo))\b/, 2),
+      p('BANK|WINGS LEVEL', R.alas, 2),
+      p('THRUST|INCREASE SMOOTHLY AS NEEDED', ambos('thr', 'smooth\\w*|increas\\w*|as needed|suave\\w*|aument\\w*', 3), 3,
+        { mal: mal(R.toga, 'Dijiste TOGA; la tarjeta dice aumentar suavemente, según haga falta.', 'You said TOGA; the card says increase smoothly as needed.') }),
+      p('SPEEDBRAKES|CHECK RETRACTED', R.sbIn, 3, { mal: M.sbOut }),
+      p('FLIGHT PATH|RECOVER SMOOTHLY', ambos('fpath', 'recover\\w*|recuper\\w*|smooth\\w*', 3), 4),
+      p('FLAPS 1|SELECT', /\b(flaps?|conf)( \S+){0,1} 1\b/, 5)
+    ] }],
+    'stall-warning-liftoff': [{ pasos: [
+      p('Announce "STALL, TOGA 15°"', /\bstall( \S+){0,3} toga( \S+){0,3} 15\b/, 1),
+      p('THRUST|TOGA', R.toga, 2),
+      p('PITCH ATTITUDE|15°', /\b(pitch|attitude|nose|actitud)( (?!thr)\S+){0,3} 15\b|\b15( deg)?( \S+)? pitch\b|^15\b/, 2,
+        { mal: mal(R.pitchNo(15), 'Dijiste otro pitch; la tarjeta dice 15°.', 'You said a different pitch; the card says 15°.') }),
+      p('BANK|WINGS LEVEL', R.alas, 2)
+    ] }],
+    'unreliable-speed': [{ pasos: [
+      p('Announce "UNRELIABLE SPEED"', /\bunreliable( \S+)? spd\b|\bspd (no|poco) (fiable|confiable)\b/, 1),
+      p('AP|OFF', R.apOff, 2, { mal: M.apKeep }), p('A/THR|OFF', R.athrOff, 2), p('FD|OFF', R.fdOff, 2),
+      p('Below THR RED ALT|15° / TOGA', ambos('15', 'toga', 4), 3),
+      p('Above THR RED ALT, below FL100|10° / CLB', /\b10( (?!15|5)\S+){0,4} clb\b/, 4),
+      p('Above THR RED ALT, above FL100|5° / CLB', /\b5( (?!15|10)\S+){0,4} clb\b/, 5),
+      p('FLAPS (if CONF 0/1/2/3)|MAINTAIN CURRENT CONF', /\b(flaps?|conf)( (?!gear|spdbrk)\S+){0,7} (maintain\w*|keep|current|manten\w*|actual)\b|\b(maintain|keep|manten\w*)( \S+){0,3} (flaps?|conf)\b/, 6),
+      p('FLAPS (if CONF FULL)|SELECT CONF 3 AND MAINTAIN', /\bfull( \S+){0,6} 3\b/, 6),
+      p('SPEEDBRAKES|CHECK RETRACTED', R.sbIn, 6, { mal: M.sbOut }),
+      p('L/G|UP', ambos('gear', 'up|arriba|retract\\w*', 3), 6),
+      p('When at or above MSA or circuit altitude: level off for troubleshooting.', /\b(level( \S+)? off|nivel\w*)\b/, 7, { o: true })
+    ] }],
+    'emergency-descent': [{ nota: ['Se comprueba solo el primer paso (memoria), hasta SPD BRK FULL. El segundo es read & do.', 'Only the first step (memory) is checked, up to SPD BRK FULL. The second is read & do.'], pasos: [
+      p('Announce "EMERGENCY DESCENT"', /\bemergency descent\b|\bdescenso de emergencia\b/, 1),
+      p('CREW OXY MASKS|USE', /\b(oxy\w*|oxig\w*|masks?|mascaras?)\b/, 2, { r: 'ambos' }),
+      p('SIGNS|ON', /\b(signs?|science|seat ?belts?|cinturon\w*|senales|letreros)\b/, 3, { r: 'pm' }),
+      p('ALT|TURN, PULL', /\balt( (?!hdg|spd)\S+){0,2} turn\w*( (?!hdg|spd)\S+){0,2} pull\b/, 3),
+      p('HDG|TURN, PULL', /\bhdg( (?!alt|spd)\S+){0,2} turn\w*( (?!alt|spd)\S+){0,2} pull\b/, 3),
+      p('SPD|PULL', ambos('spd', 'pull', 2, OTRO), 3),
+      p('FMA|ANNOUNCE / CHECK', /\bfma\b/, 4, { r: 'ambos' }),
+      p('THR LEVERS|IDLE', ambos('thr', 'idle|ralenti', 3), 5, { o: true }),
+      p('SPD BRK|FULL', R.sbFull, 5)
+    ] }],
+    'egpws-warning': [{ pasos: [p('Announce "PULL UP - TOGA"', /\bpull ?up( \S+){0,2} toga\b/, 1)].concat(terreno(2)) }],
+    'egpws-caution': [
+      { n: ['Terreno, noche o IMC', 'Terrain, night or IMC'], pasos: terreno(1) },
+      { n: ['Terreno, día y VMC', 'Terrain, day and VMC'], pasos: [p('FLIGHT PATH|ADJUST', R.fpath, 1)] },
+      { n: ['Sink rate', 'Sink rate'], pasos: [p('Above 1000 ft AAL IMC / 500 ft AAL VMC|FLIGHT PATH — ADJUST', R.fpath, 1), p('Below 1000 ft AAL IMC / 500 ft AAL VMC|GO-AROUND — CONSIDER', R.ga, 1)] },
+      { n: ["Don't sink", "Don't sink"], pasos: [p('FLIGHT PATH|ADJUST', R.fpath, 1)] },
+      { n: ['Too low gear / flaps', 'Too low gear / flaps'], pasos: [p('GO-AROUND|PERFORM', R.ga, 1)] },
+      { n: ['Glideslope', 'Glideslope'], pasos: [p('Above 1000 ft AAL IMC / 500 ft AAL VMC|FLIGHT PATH — ADJUST', R.fpath, 1), p('Below 1000 ft AAL IMC / 500 ft AAL VMC|GO-AROUND — CONSIDER', R.ga, 1)] }
+    ],
+    'tcas-ta': [
+      { n: ['Sin función AP/FD TCAS', 'Without AP/FD TCAS'], pasos: [
+        p('Announce "TCAS, I have control"', [/\btcas\b/, R.control], 1),
+        p('DO NOT PERFORM A MANEUVER BASED ON A TA ALONE.', /\b(not|no)( \S+){0,5} (man\w*euv\w*|maniobr\w*)\b/, 2)] },
+      { n: ['Con función AP/FD TCAS', 'With AP/FD TCAS'], pasos: [
+        p('If AP/FD TCAS mode arms|Announce "TCAS blue"', /\btcas( \S+){0,2} (blue|azul)\b/, 1),
+        p('If AP/FD TCAS mode does not arm|Announce "TCAS, I have control"', R.control, 1)] }
+    ],
+    'tcas-ra': [
+      { n: ['RA (caso general)', 'RA (general case)'], pasos: [
+        p('AP (if engaged)|OFF', R.apOff, 1, { mal: mal(R.apOn, 'Dijiste mantener el AP. Eso vale con el modo AP/FD TCAS; esta tarjeta es la rama sin esa función: OFF.', 'You said keep the AP. That applies with the AP/FD TCAS mode; this card is the branch without it: OFF.') }),
+        p('BOTH FDs|OFF', R.fdOff, 2, { r: 'ambos' }),
+        p('VERTICAL SPEED|ADJUST or MAINTAIN', /\bvs( \S+){0,4} (adjust\w*|maintain\w*|follow\w*|green|ajust\w*|segu\w*|verde)\b|\b(follow|adjust|fly|seguir|sigo)( \S+){0,4} (green|vs|verde)\b/, 3)
+      ].concat(cierreRA) },
+      { n: ['Climb RA en aproximación, CONF 3 o FULL', 'Climb RA on approach, CONF 3 or FULL'], pasos: [
+        p('GO-AROUND|PERFORM', R.ga, 1), p('VERTICAL SPEED|MONITOR', ambos('vs', 'monitor\\w*|check\\w*|vigil\\w*|control\\w*', 3), 2, { r: 'pm' })
+      ].concat(cierreRA) }
+    ],
+    'windshear-reactive': [
+      { n: ['Despegue, después de V1', 'Takeoff, after V1'], pasos: [
+        p('Announce "WINDSHEAR, WINDSHEAR, WINDSHEAR"', /\bwindshear\b/, 1), p('THR LEVERS|TOGA', R.toga, 2),
+        p('REACHING VR|ROTATE', ambos('vr', 'rotat\\w*|rot\\w*', 3), 3, { mal: mal(/\bv1( \S+){0,3} rota\w*/, 'Dijiste rotar en V1; la tarjeta dice al llegar a VR.', 'You said rotate at V1; the card says reaching VR.') }),
+        p('SRS ORDERS|FOLLOW', R.srs, 4), p(NOCONF_WS, R.conf, 4)] },
+      { n: ['En vuelo o aterrizaje', 'Airborne or landing'], pasos: [
+        p('Announce "WINDSHEAR, WINDSHEAR, WINDSHEAR"', /\bwindshear\b/, 1), p('THR LEVERS AT TOGA|SET OR CONFIRM', R.toga, 2),
+        p('AP (if engaged)|KEEP ON', R.apOn, 3, { mal: mal(R.apOff, 'Dijiste AP OFF; la tarjeta dice mantenerlo.', 'You said AP OFF; the card says keep it on.') }),
+        p('SRS ORDERS|FOLLOW', R.srs, 4), p(NOCONF_WS, R.conf, 4)] }
+    ],
+    'loss-of-braking': [{ pasos: [
+      p('Announce "LOSS OF BRAKING"', /\blossbraking\b/, 1),
+      p('REV|MAX', ambos('rev\\w*', 'max\\w*|full', 3), 2),
+      p('BRAKE PEDALS|RELEASE (PF)', ambos('brake|pedals?|pedales', 'releas\\w*|solt\\w*|liber\\w*', 2), 3),
+      p('A/SKID OFF|ORDER (PF)', ambos('askid', 'order\\w*|orden\\w*', 3), 4, { o: true }),
+      p('A/SKID & N/W STRG|OFF (PM)', cerca('askid', 'off', 3, 'on'), 4),
+      p('BRAKE PEDALS|PRESS', ambos('brake|pedals?|pedales', 'press|appl\\w*|aplic\\w*|pis\\w*|presion\\w*', 2, 'releas\\w*'), 5),
+      p('MAX BRK PR|1000 PSI', /\b1000\b/, 5),
+      p('PARK BRAKE|USE', /\bparkbrake\b/, 6)
+    ] }],
+    'rejected-takeoff': [{ pasos: [
+      p('Captain: "STOP"', /\bstop\b/, 1),
+      p('THRUST LEVERS|IDLE', ambos('thr', 'idle|ralenti', 2), 2), p('REVERSE THRUST|MAX AVAIL', ambos('rev\\w*', 'max\\w*|full', 3), 2),
+      p('REVERSERS|STOWED', ambos('rev\\w*', 'stow\\w*|guard\\w*', 2), 3), p('PARKING BRAKE|ON', /\bparkbrake\b/, 3),
+      p('CABIN CREW|ALERT', /\b(cabin|crew|tripulacion|cabina)\b/, 4), p('ECAM ACTIONS|ORDER', /\becam\b/, 4),
+      p('REMAIN STATIONARY WHILE THE CREW EVALUATES THE SITUATION.', /\b(stationary|detenido|evaluat\w*|evalua\w*)\b/, 5, { o: true })
+    ] }],
+    'eng-fail-after-v1': [{ pasos: [
+      p('RUDDER|MAINTAIN CENTRELINE', /\b(cent(er|re) ?line|eje|rudder (?!trim)\S+|maintain rudder)\b/, 1),
+      p('ROTATION AT VR|≈3°/s TO 12.5°', /\b12 (point |punto )?5\b/, 2),
+      p('SRS|FOLLOW', R.srs, 3), p('BETA TARGET|CENTRE WITH RUDDER', /\bbeta\b/, 3), p('RUDDER TRIM|RELIEVE PEDAL', /\btrim\w*\b/, 3),
+      p('AP|ENGAGE WHEN TRIMMED', R.apOn, 4),
+      p('V/S|PUSH (LEVEL OFF)', /\b(vs( \S+){0,2} push|push( \S+){0,2} vs|level( \S+)? off|nivel\w*)\b/, 5),
+      p('FLAPS|RETRACT ON SCHEDULE', ambos('flaps?', 'retract\\w*|schedule|up|0|1', 3), 6),
+      p('ALT|PULL (OP CLB)', /\balt( \S+){0,2} pull\b|\bpull( \S+)? alt\b|\bop(en)? clb\b/, 7), p('THR LEVERS|MCT', /\bmct\b/, 7)
+    ] }],
+    'eng-fail-cruise': [
+      { n: ['Estrategia estándar', 'Standard strategy'], pasos: crucero().concat([p('SPEED|M .78 / 300 kt', [/\b(0?78)\b/, /\b300\b/], 3)]) },
+      { n: ['Obstáculos (drift down)', 'Obstacle (drift down)'], pasos: crucero().concat([p('SPEED|GREEN DOT', /\bgreen ?dot\b/, 3)]) }
+    ]
+  };
+
+  /* ---------------------------------------------------------
+     3. Tarjetas: cada paso debe existir, letra por letra, en la tarjeta
+     --------------------------------------------------------- */
+  var ITEM = {}, POR_TITULO = {}, CLAVES = {};
+  window.A320Memory.items.forEach(function (it) {
+    ITEM[it.id] = it; POR_TITULO[it.titulo] = it;
+    var c = CLAVES[it.id] = {};
+    it.secciones.forEach(function (s) {
+      s.items.forEach(function (b) { if (b.t === 'row') c[b.l + '|' + b.v] = 1; else if (b.x) c[b.x] = 1; });
+    });
+  });
+  function verificar() {
+    var malos = [];
+    Object.keys(ESC).forEach(function (id) {
+      ESC[id].forEach(function (e) { e.pasos.forEach(function (s) { if (!CLAVES[id] || !CLAVES[id][s.k]) malos.push(id + ' → ' + s.k); }); });
+    });
+    if (malos.length) console.warn('[a320 recitado] pasos que ya no coinciden con su tarjeta:', malos);
+    return malos;
+  }
+
+  /* ---------------------------------------------------------
+     4. Evaluación
+     --------------------------------------------------------- */
+  function rolDe(id) {
+    var rol = (typeof estado !== 'undefined' && estado && estado.a320 && estado.a320.rol) || 'ambos';
+    var ts = (window.A320Memory.taskSharing || {})[id];
+    return (rol !== 'ambos' && ts && ts[0].cols[0] === 'PF') ? rol : 'ambos';
+  }
+  function pasosDe(id, esc, rol) {
+    var todos = ESC[id][esc].pasos;
+    if (rol === 'ambos') return { lista: todos, sinReparto: false };
+    var mios = todos.filter(function (s) { return s.r === rol || s.r === 'ambos'; });
+    return mios.some(function (s) { return !s.o; }) ? { lista: mios, sinReparto: false } : { lista: todos, sinReparto: true };
+  }
+  function posiciones(re, t) {
+    var g = new RegExp(re.source, 'g'), out = [], m;
+    while ((m = g.exec(t))) { out.push(m.index); g.lastIndex = m.index + 1; }
+    return out;
+  }
+  function evaluar(id, esc, texto, rol) {
+    var sel = pasosDe(id, esc || 0, rol || 'ambos'), t = normalizar(texto);
+    var res = sel.lista.map(function (s) {
+      if (!CLAVES[id][s.k]) return { paso: s, est: 'manual', pos: [] };
+      var pos = s.m.map(function (re) { return posiciones(re, t); });
+      if (pos.every(function (x) { return x.length; })) return { paso: s, est: 'ok', pos: pos[0] };
+      if (s.mal && s.mal.re.test(t)) return { paso: s, est: 'distinto', pos: [] };
+      return { paso: s, est: s.o ? 'cond' : 'falta', pos: [] };
+    });
+    marcarOrden(res);
+    return { pasos: res, sinReparto: sel.sinReparto, texto: t };
+  }
+  // fuera de orden: lo que queda fuera de la secuencia creciente más larga
+  function marcarOrden(res) {
+    var dichos = res.filter(function (r) { return r.est === 'ok' && r.pos.length; });
+    dichos.sort(function (a, b) { return a.paso.g - b.paso.g; });
+    var L = dichos.map(function (r, i) {
+      return r.pos.map(function (q) {
+        return { n: 1, ant: null, i: i, q: q };
+      });
+    });
+    var top = null;
+    for (var i = 0; i < L.length; i++) L[i].forEach(function (c) {
+      for (var j = 0; j < i; j++) L[j].forEach(function (d) {
+        var igual = dichos[j].paso.g === dichos[i].paso.g;
+        // dentro del mismo grupo el orden es libre: se compara con el máximo acumulado
+        if ((igual ? d.min <= c.q : d.max <= c.q) && d.n + 1 > c.n) { c.n = d.n + 1; c.ant = d; }
+      });
+      var a = c.ant, mismo = a && dichos[a.i].paso.g === dichos[i].paso.g;
+      c.min = !a ? 0 : (mismo ? a.min : a.max);
+      c.max = a ? Math.max(a.max, c.q) : c.q;
+      if (!top || c.n > top.n) top = c;
+    });
+    var dentro = {};
+    for (; top; top = top.ant) dentro[top.i] = 1;
+    dichos.forEach(function (r, k) { r.orden = !dentro[k]; });
+  }
+
+  /* ---------------------------------------------------------
+     5. Estadística por paso (viaja en estado.a320rec)
+     --------------------------------------------------------- */
+  function limpiarRec(raw) {
+    var out = {};
+    Object.keys(ESC).forEach(function (id) {
+      ESC[id].forEach(function (e, i) {
+        var o = raw && raw[id + '#' + i];
+        if (!o || typeof o.n !== 'number' || !(o.n > 0)) return;
+        var f = {};
+        e.pasos.forEach(function (s) { var v = o.f && o.f[s.k]; if (typeof v === 'number' && v > 0) f[s.k] = v; });
+        out[id + '#' + i] = { n: o.n, f: f };
+      });
+    });
+    return out;
+  }
+  if (typeof window.migrarEstado === 'function') {
+    var _migrar = window.migrarEstado;
+    window.migrarEstado = function (prog) {
+      var out = _migrar.apply(this, arguments);
+      try { out.a320rec = limpiarRec(prog && prog.a320rec); } catch (e) { out.a320rec = {}; }
+      return out;
+    };
+  }
+  function rec() {
+    if (typeof estado === 'undefined' || !estado) return {};
+    if (!estado.a320rec) estado.a320rec = {};
+    return estado.a320rec;
+  }
+  function anotar() {
+    if (!ses || !ses.res) return;
+    var k = ses.id + '#' + ses.esc, r = rec()[k] || (rec()[k] = { n: 0, f: {} });
+    r.n++;
+    ses.res.pasos.forEach(function (x) { if (x.est === 'falta' || x.est === 'distinto') r.f[x.paso.k] = (r.f[x.paso.k] || 0) + 1; });
+  }
+
+  /* ---------------------------------------------------------
+     6. Voz
+     --------------------------------------------------------- */
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  var voz = { rec: null, activa: false, base: '', fin: null, cortes: 0 };
+  function unir(a, b) { return (a && b) ? a.replace(/\s+$/, '') + ' ' + b.replace(/^\s+/, '') : (a || b || ''); }
+  function leer(ev) {
+    var fin = [], prov = '';
+    for (var i = 0; i < ev.results.length; i++) {
+      var r = ev.results[i], tx = (r[0] && r[0].transcript || '').trim();
+      if (!tx) continue;
+      if (!r.isFinal) { prov = unir(prov, tx); continue; }
+      // Chrome en Android repite lo anterior en cada resultado final
+      var u = fin[fin.length - 1];
+      if (u && tx.toLowerCase().indexOf(u.toLowerCase() + ' ') === 0) fin[fin.length - 1] = tx; else fin.push(tx);
+    }
+    return unir(fin.join(', '), prov);
+  }
+  function abrirRec() {
+    var r = new SR(), t0 = Date.now();
+    r.lang = idiomaVoz(); r.continuous = true; r.interimResults = true;
+    r.onresult = function (ev) { if (voz.rec !== r || !ses) return; voz.cortes = 0; ses.texto = unir(voz.base, leer(ev)); pintarTexto(); };
+    r.onerror = function (ev) {
+      if (voz.rec !== r || ev.error === 'no-speech' || ev.error === 'aborted') return;
+      voz.activa = false;
+      if (ses) ses.error = ev.error;
+    };
+    r.onend = function () {
+      if (voz.rec !== r) return;
+      if (voz.activa) {                            // el navegador corta en los silencios: se retoma
+        voz.cortes = Date.now() - t0 < 700 ? voz.cortes + 1 : 0;
+        if (voz.cortes < 4) { voz.base = ses ? ses.texto : ''; try { abrirRec(); return; } catch (e) { /* se detiene abajo */ } }
+        voz.activa = false;
+        if (ses) ses.error = 'network';
+      }
+      voz.rec = null;
+      var f = voz.fin; voz.fin = null;
+      if (f) f(); else pintar();
+    };
+    voz.rec = r;
+    r.start();
+  }
+  function escuchar() {
+    ses.res = null; ses.error = null;
+    voz.base = ses.texto; voz.activa = true; voz.cortes = 0; voz.fin = null;
+    try { abrirRec(); } catch (e) { voz.activa = false; voz.rec = null; ses.error = 'start'; }
+    pintar();
+  }
+  function detener(luego) {
+    if (!voz.rec) { if (luego) luego(); return; }
+    var r = voz.rec, hecho = false;
+    voz.activa = false;
+    voz.fin = function () { if (!hecho) { hecho = true; if (luego) luego(); } };
+    try { r.stop(); } catch (e) { /* ya parado */ }
+    setTimeout(function () { if (voz.rec === r) { voz.rec = null; var f = voz.fin; voz.fin = null; if (f) f(); } }, 1500);
+  }
+  function cortar() {
+    var r = voz.rec; voz.rec = null; voz.activa = false; voz.fin = null;
+    if (r) { try { r.abort(); } catch (e) { /* ya parado */ } }
+  }
+  var LS = 'hvi_pca_trainer:a320voz';
+  function idiomaVoz() { var v; try { v = window.localStorage.getItem(LS); } catch (e) { /* sin storage */ } return v === 'es-ES' ? 'es-ES' : 'en-US'; }
+
+  /* ---------------------------------------------------------
+     7. Interfaz
+     --------------------------------------------------------- */
+  function L(es, en) { return window.I18N && window.I18N.lang === 'en' ? en : es; }
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  var ses = null;   // { clave, id, esc, texto, res, error }
+  var ERR = {
+    'not-allowed': ['El navegador no tiene permiso para usar el micrófono. Actívalo en el candado de la barra de direcciones, o escribe la respuesta.', 'The browser has no microphone permission. Allow it from the padlock in the address bar, or type your answer.'],
+    'audio-capture': ['No se encontró ningún micrófono. Conecta uno o escribe la respuesta.', 'No microphone was found. Connect one, or type your answer.'],
+    network: ['El servicio de voz del navegador no responde. Revisa la conexión o escribe la respuesta.', "The browser's speech service is not responding. Check your connection, or type your answer."],
+    otro: ['No se pudo iniciar el dictado. Escribe la respuesta.', 'Dictation could not start. Type your answer instead.']
+  };
+  ERR['service-not-allowed'] = ERR['not-allowed'];
+
+  function caja() { return document.getElementById('a320RecBox'); }
+  function pintarTexto() { var t = document.getElementById('a320RecTxt'); if (t) { t.value = ses.texto; t.scrollTop = t.scrollHeight; } }
+
+  function resumen() {
+    var q = ses.res.pasos.filter(function (x) { return !x.paso.o && x.est !== 'manual'; });
+    var ok = q.filter(function (x) { return x.est === 'ok'; }).length;
+    return { ok: ok, total: q.length, orden: ses.res.pasos.some(function (x) { return x.est === 'ok' && x.orden; }) };
+  }
+  function htmlResultado() {
+    var r = resumen(), n = rec()[ses.id + '#' + ses.esc];
+    var completo = r.ok === r.total;
+    var h = '<div class="rec-sum ' + (completo && !r.orden ? 'bien' : 'mal') + '"><b>' + r.ok + ' / ' + r.total + '</b> <span>' +
+      (completo ? (r.orden ? L('Completo, pero con pasos fuera de orden', 'Complete, but with steps out of order') : L('Completo y en orden', 'Complete and in order'))
+        : L('Te faltó lo marcado en rojo', 'You missed what is marked in red')) + '</span></div><ol class="rec-list">';
+    ses.res.pasos.forEach(function (x, i) {
+      var pk = x.paso.k.split('|'), et = {
+        ok: x.orden ? L('Fuera de orden', 'Out of order') : L('Dicho', 'Said'), falta: L('Faltó', 'Missed'), distinto: L('Distinto', 'Different'),
+        cond: L('Condicional', 'Conditional'), manual: L('Compruébalo tú', 'Check it yourself')
+      }[x.est];
+      var veces = n && n.f[x.paso.k], cls = x.est === 'ok' && x.orden ? 'orden' : x.est;
+      h += '<li class="' + cls + '"><button type="button" data-paso="' + i + '"><span class="rec-l">' + esc(pk[0]) + (pk[1] ? ' <b>' + esc(pk[1]) + '</b>' : '') +
+        (x.est === 'distinto' ? '<small>' + esc(L(x.paso.mal.es, x.paso.mal.en)) + '</small>' : '') +
+        (veces && (x.est === 'falta' || x.est === 'distinto') ? '<small>' + L('También se te escapó en ' + veces + ' de ' + n.n + ' intentos anteriores', 'Also missed in ' + veces + ' of ' + n.n + ' earlier attempts') + '</small>' : '') +
+        '</span><span class="rec-e">' + et + '</span></button></li>';
+    });
+    h += '</ol><p class="rec-hint">' + L('¿El dictado oyó mal? Toca un paso para corregirlo.', 'Did dictation mishear you? Tap a step to correct it.') +
+      (ses.res.sinReparto ? ' ' + L('Esta tarjeta no asigna acciones a tu rol: se comprueban todas.', 'This card assigns no actions to your role: all of them are checked.') : '') + '</p>';
+    return h;
+  }
+
+  function pintar() {
+    var c = caja();
+    if (!c || !ses) return;
+    var foco = document.activeElement && c.contains(document.activeElement) ? document.activeElement.getAttribute('data-f') : null;
+    var esces = ESC[ses.id], oye = !!voz.rec, h = '';
+    if (ses.revelada) {
+      if (!ses.res) { c.innerHTML = ''; c.hidden = true; return; }
+      var r = resumen(), bien = r.ok === r.total && !r.orden;
+      h = '<details class="rec-det" open><summary>' + L('Tu recitado', 'Your recitation') + '</summary>' + htmlResultado() + '</details><p class="rec-hint">' +
+        (bien ? L('Según el recitado, la sabías. La última palabra es tuya.', 'Based on your recitation, you knew it. You have the last word.')
+          : L('Según el recitado, conviene repasarla. La última palabra es tuya.', 'Based on your recitation, this one needs review. You have the last word.')) + '</p>';
+    } else {
+      if (esces.length > 1) {
+        h += '<div class="rec-chips" role="group" aria-label="' + L('Situación', 'Situation') + '">' + esces.map(function (e, i) {
+          return '<button type="button" data-esc="' + i + '" data-f="esc' + i + '" aria-pressed="' + (i === ses.esc) + '"' + (oye ? ' disabled' : '') + '>' + esc(L(e.n[0], e.n[1])) + '</button>';
+        }).join('') + '</div>';
+      }
+      if (SR) {
+        h += '<div class="rec-voz"><button type="button" class="btn ' + (oye ? 'btn-a320red rec-on' : 'btn-a320amber') + '" data-f="mic" id="a320RecMic">' +
+          (oye ? L('Terminar y comprobar', 'Finish and check') : (ses.texto ? L('Seguir recitando', 'Continue reciting') : L('Recitar en voz alta', 'Recite out loud'))) + '</button>' +
+          '<div class="a320-rolseg" role="group" aria-label="' + L('Idioma en que recitas', 'Language you recite in') + '">' +
+          [['en-US', L('Inglés', 'English')], ['es-ES', L('Español', 'Spanish')]].map(function (o) {
+            return '<button type="button" data-voz="' + o[0] + '" data-f="' + o[0] + '" class="' + (idiomaVoz() === o[0] ? 'on' : '') + '" aria-pressed="' + (idiomaVoz() === o[0]) + '"' + (oye ? ' disabled' : '') + '>' + o[1] + '</button>';
+          }).join('') + '</div></div>';
+      }
+      if (ses.error) h += '<p class="rec-err" role="alert">' + L.apply(null, ERR[ses.error] || ERR.otro) + '</p>';
+      h += '<label class="rec-lbl" for="a320RecTxt">' + (oye ? L('Escuchando…', 'Listening…') : SR ? L('Lo que dijiste (puedes corregirlo o escribirlo)', 'What you said (you can edit or type it)')
+        : L('Este navegador no tiene dictado. Escribe las acciones.', 'This browser has no dictation. Type the actions.')) + '</label>' +
+        '<textarea id="a320RecTxt" data-f="txt" rows="3" spellcheck="false"' + (oye ? ' readonly' : '') + '></textarea>';
+      if (!oye) h += '<div class="rec-acts"><button type="button" class="btn btn-ghost a320-small" data-f="chk" id="a320RecChk">' + L('Comprobar', 'Check') + '</button>' +
+        '<button type="button" class="btn btn-ghost a320-small" data-f="clr" id="a320RecClr">' + L('Borrar', 'Clear') + '</button></div>';
+      if (ses.vacio) h += '<p class="rec-err" role="alert">' + L('No hay nada que comprobar todavía. Recita o escribe las acciones.', 'Nothing to check yet. Recite or type the actions.') + '</p>';
+      if (ESC[ses.id][ses.esc].nota) h += '<p class="rec-hint">' + esc(L.apply(null, ESC[ses.id][ses.esc].nota)) + '</p>';
+      h += '<div aria-live="polite">' + (ses.res ? htmlResultado() : '') + '</div>';
+    }
+    c.hidden = false;
+    c.innerHTML = h;
+    var t = document.getElementById('a320RecTxt');
+    if (t) { t.value = ses.texto; t.oninput = function () { ses.texto = t.value; ses.vacio = false; }; }
+    if (foco) { var f = c.querySelector('[data-f="' + foco + '"]'); if (f) f.focus({ preventScroll: true }); }
+  }
+  function comprobar() {
+    if (!ses) return;
+    ses.vacio = !ses.texto.trim() && !ses.error;
+    ses.res = ses.texto.trim() ? evaluar(ses.id, ses.esc, ses.texto, rolDe(ses.id)) : null;
+    pintar();
+  }
+  function clic(ev) {
+    var b = ev.target.closest ? ev.target.closest('button') : null;
+    if (!b || !ses) return;
+    if (b.id === 'a320RecMic') { ses.vacio = false; if (voz.rec) detener(comprobar); else escuchar(); }
+    else if (b.id === 'a320RecChk') comprobar();
+    else if (b.id === 'a320RecClr') { ses.texto = ''; ses.res = null; ses.error = null; ses.vacio = false; pintar(); }
+    else if (b.hasAttribute('data-esc')) { ses.esc = +b.getAttribute('data-esc'); ses.texto = ''; ses.res = null; ses.vacio = false; pintar(); }
+    else if (b.hasAttribute('data-voz')) { try { window.localStorage.setItem(LS, b.getAttribute('data-voz')); } catch (e) { /* sin storage */ } pintar(); }
+    else if (b.hasAttribute('data-paso')) {
+      var i = +b.getAttribute('data-paso'), x = ses.res.pasos[i];
+      if (x.est === 'ok') { x.est = x.paso.o ? 'cond' : 'falta'; x.orden = false; } else { x.est = 'ok'; x.pos = []; x.orden = false; }
+      pintar();
+      var otra = caja().querySelector('[data-paso="' + i + '"]'); if (otra) otra.focus({ preventScroll: true });
+    }
+  }
+
+  function montar() {
+    var slot = document.getElementById('a320FlashSlot');
+    var flash = slot && slot.querySelector('.a320-flash');
+    if (!flash) { cortar(); ses = null; return; }
+    if (flash.querySelector('#a320RecBox')) return;
+    var it = POR_TITULO[flash.querySelector('.ttl').textContent];
+    if (!it || !ESC[it.id]) { cortar(); ses = null; return; }
+    var clave = document.getElementById('a320FlashProg').textContent + it.id;
+    cortar();
+    if (!ses || ses.clave !== clave) ses = { clave: clave, id: it.id, esc: 0, texto: '', res: null, error: null };
+    ses.revelada = !document.getElementById('a320Reveal');
+    var c = document.createElement('div');
+    c.id = 'a320RecBox';
+    c.addEventListener('click', clic);
+    var cuerpo = flash.querySelector('.fbody');
+    if (ses.revelada) flash.insertBefore(c, cuerpo); else flash.insertBefore(c, cuerpo.nextSibling);
+    flash.classList.toggle('rec', !ses.revelada);
+    pintar();
+  }
+
+  var CSS = [
+    '.a320-flash.rec .fprompt{padding:18px 10px 4px !important;}', '.a320-flash.rec{min-height:0;}', '.a320-flash.rec .fbody{flex:0 0 auto;}',
+    '#a320RecBox{padding:4px 22px 20px; width:100%; max-width:720px; margin:0 auto; box-sizing:border-box;}',
+    '#a320RecBox[hidden]{display:none;}',
+    '#a320RecBox .rec-chips{display:flex; flex-wrap:wrap; gap:6px; margin-bottom:14px;}',
+    '#a320RecBox .rec-chips button{background:var(--a320-panel-2); border:1px solid var(--a320-hair); color:var(--a320-grey); font:600 13px var(--f-body); padding:9px 12px; border-radius:8px; cursor:pointer;}',
+    '#a320RecBox .rec-chips button[aria-pressed="true"]{color:#fff; border-color:var(--a320-amber);}',
+    '#a320RecBox .rec-voz{display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:14px;}',
+    '#a320RecBox .rec-voz .btn{flex:1 1 220px;}', '#a320RecBox .rec-voz .a320-rolseg button{padding:12px 14px;}',
+    '#a320RecBox .rec-on{animation:recPulso 1.6s ease-in-out infinite;}', '@keyframes recPulso{50%{border-color:var(--red);}}',
+    '#a320RecBox .rec-lbl{display:block; color:var(--a320-grey); font-size:13px; margin-bottom:6px;}',
+    '#a320RecBox textarea{width:100%; box-sizing:border-box; background:var(--a320-panel); border:1px solid var(--a320-hair); border-radius:10px; color:var(--a320-white); font:16px/1.5 var(--f-body); padding:11px 13px; resize:vertical;}',
+    '#a320RecBox button:focus-visible,#a320RecBox textarea:focus-visible{outline:2px solid var(--cyan); outline-offset:2px;}',
+    '#a320RecBox button:disabled{opacity:.55; cursor:default;}',
+    '#a320RecBox .rec-acts{display:flex; gap:8px; margin-top:8px;}',
+    '#a320RecBox .rec-err{color:var(--red); font-size:14px; margin:10px 0;}', '#a320RecBox .rec-hint{color:var(--a320-grey); font-size:13px; line-height:1.5; margin:10px 0 0;}',
+    '#a320RecBox .rec-sum{display:flex; align-items:baseline; gap:12px; margin:18px 0 8px; color:var(--a320-white); font-size:15px;}',
+    '#a320RecBox .rec-sum b{font:800 30px/1 var(--f-display); font-variant-numeric:tabular-nums;}',
+    '#a320RecBox .rec-sum.bien b{color:var(--green);}', '#a320RecBox .rec-sum.mal b{color:var(--a320-amber);}',
+    '#a320RecBox .rec-list{list-style:none; margin:0; padding:0;}', '#a320RecBox .rec-list li{border-top:1px solid var(--a320-hair);}',
+    '#a320RecBox .rec-list button{width:100%; display:flex; justify-content:space-between; gap:14px; align-items:baseline; background:none; border:none; padding:10px 0; text-align:left; cursor:pointer; color:var(--a320-white); font:15px/1.4 var(--f-body);}',
+    '#a320RecBox .rec-l{min-width:0;}', '#a320RecBox .rec-l small{display:block; color:var(--a320-grey); font-size:13px;}',
+    '#a320RecBox .rec-e{flex:0 0 auto; font-size:13px; font-weight:700; color:var(--a320-grey);}',
+    '#a320RecBox .ok .rec-e{color:var(--green);}', '#a320RecBox .falta .rec-e,#a320RecBox .falta .rec-l,#a320RecBox .distinto .rec-e{color:var(--red);}',
+    '#a320RecBox .orden .rec-e{color:var(--a320-amber);}', '#a320RecBox .cond .rec-l{color:var(--a320-grey);}',
+    '#a320RecBox .rec-det{border-bottom:1px solid var(--a320-hair); padding:14px 0;}', '#a320RecBox .rec-det summary{cursor:pointer; color:var(--a320-white); font-weight:700;}',
+    '@media (prefers-reduced-motion:reduce){#a320RecBox .rec-on{animation:none;}}'
+  ].join('\n');
+
+  function iniciar() {
+    var slot = document.getElementById('a320FlashSlot');
+    if (!slot) { console.warn('[a320 recitado] no se encontró la pantalla de tarjetas'); return; }
+    var st = document.createElement('style'); st.id = 'a320RecCss'; st.textContent = CSS; document.head.appendChild(st);
+    new MutationObserver(montar).observe(slot, { childList: true });
+    new MutationObserver(function () { pintar(); }).observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });
+    // se anota al calificar, antes de que el módulo A320 guarde y pase de tarjeta
+    slot.addEventListener('click', function (ev) {
+      var b = ev.target.closest ? ev.target.closest('#a320Ok, #a320No') : null;
+      if (b) anotar();
+    }, true);
+    document.addEventListener('click', function (ev) {
+      if (ev.target.id === 'a320FlashExit' && voz.rec) { cortar(); pintar(); }
+      if (ev.target.id === 'a320Reset' && estado.a320 && !Object.keys(estado.a320.vistas).length && !Object.keys(estado.a320.sabidas).length && !Object.keys(estado.a320.falladas).length) {
+        estado.a320rec = {};
+        if (typeof guardarProgresoAhora === 'function') guardarProgresoAhora();
+      }
+    });
+    document.addEventListener('visibilitychange', function () { if (document.hidden && voz.rec) { cortar(); pintar(); } });
+    montar();
+    console.log('[a320 recitado] instalado: ' + Object.keys(ESC).length + ' tarjetas, voz ' + (SR ? 'disponible' : 'no disponible (se escribe)'));
+  }
+
+  window.A320Recitado = { evaluar: evaluar, normalizar: normalizar, verificar: verificar, escenarios: ESC };
+  verificar();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', iniciar); else iniciar();
+})();
+</script>
 </body>
 </html>
